@@ -352,6 +352,233 @@ def test_pr_is_open_reads_the_state(monkeypatch):
     assert publish_review.pr_is_open(REPO, 2145) is False
 
 
+def _fake_gh(monkeypatch, payload):
+    monkeypatch.setattr(
+        publish_review.subprocess,
+        "run",
+        lambda cmd, **k: subprocess.CompletedProcess(
+            cmd, 0, stdout=json.dumps(payload), stderr=""
+        ),
+    )
+
+
+def test_preflight_refuses_an_open_pr_whose_head_moved(monkeypatch):
+    _fake_gh(
+        monkeypatch,
+        {"state": "OPEN", "headRefOid": "b" * 40, "baseRefName": "main"},
+    )
+
+    with pytest.raises(publish_review.HeadMovedError, match="head is"):
+        publish_review.preflight(REPO, 2145, head=HEAD, base="main")
+
+
+def test_preflight_refuses_an_open_pr_whose_base_moved(monkeypatch):
+    _fake_gh(
+        monkeypatch,
+        {"state": "OPEN", "headRefOid": HEAD, "baseRefName": "staging"},
+    )
+
+    with pytest.raises(publish_review.HeadMovedError, match="base is"):
+        publish_review.preflight(REPO, 2145, head=HEAD, base="main")
+
+
+def test_preflight_accepts_the_reviewed_head(monkeypatch):
+    _fake_gh(
+        monkeypatch,
+        {"state": "OPEN", "headRefOid": HEAD, "baseRefName": "main"},
+    )
+
+    info = publish_review.preflight(REPO, 2145, head=HEAD, base="main")
+
+    assert info.is_open is True
+
+
+def test_preflight_allows_a_moved_head_only_with_the_flag(monkeypatch):
+    _fake_gh(
+        monkeypatch,
+        {"state": "OPEN", "headRefOid": "b" * 40, "baseRefName": "main"},
+    )
+
+    info = publish_review.preflight(
+        REPO, 2145, head=HEAD, base="main", allow_head_moved=True
+    )
+
+    assert info.head == "b" * 40
+
+
+def test_preflight_skips_the_head_compare_on_a_merged_pr(monkeypatch):
+    # A merged PR has no merge gate left; the publish path falls back to an
+    # issue comment instead of refusing the post-merge note.
+    _fake_gh(
+        monkeypatch,
+        {"state": "MERGED", "headRefOid": "b" * 40, "baseRefName": "main"},
+    )
+
+    info = publish_review.preflight(REPO, 2145, head=HEAD, base="main")
+
+    assert info.is_open is False
+
+
+def test_verify_published_accepts_a_matching_formal_review(monkeypatch):
+    body = publish_review.compose(
+        "prosa", (), head=HEAD, base="main", round_number=2, flag="approve"
+    )
+    monkeypatch.setattr(
+        publish_review,
+        "read_thread_items",
+        lambda repo, pr: [
+            {
+                "surface": "review",
+                "author": "jjgouveia",
+                "created_at": "2026-12-28T10:00:00Z",
+                "state": "APPROVED",
+                "body": body,
+            }
+        ],
+    )
+
+    item = publish_review.verify_published(
+        REPO, 2145, round_number=2, head=HEAD, flag="approve", closed=False,
+        reviewer="jjgouveia",
+    )
+
+    assert item["surface"] == "review"
+
+
+def test_verify_published_rejects_an_issue_comment_on_an_open_pr(monkeypatch):
+    body = publish_review.compose(
+        "prosa", (), head=HEAD, base="main", round_number=1, flag="comment"
+    )
+    monkeypatch.setattr(
+        publish_review,
+        "read_thread_items",
+        lambda repo, pr: [
+            {
+                "surface": "comment",
+                "author": "jjgouveia",
+                "created_at": "2026-12-28T10:00:00Z",
+                "state": "",
+                "body": body,
+            }
+        ],
+    )
+
+    with pytest.raises(publish_review.GitHubError, match="formal review"):
+        publish_review.verify_published(
+            REPO, 2145, round_number=1, head=HEAD, flag="comment", closed=False,
+            reviewer="jjgouveia",
+        )
+
+
+def test_verify_published_accepts_a_comment_on_a_closed_pr(monkeypatch):
+    body = publish_review.compose(
+        "prosa", (), head=HEAD, base="main", round_number=1,
+        flag="request-changes",
+    )
+    monkeypatch.setattr(
+        publish_review,
+        "read_thread_items",
+        lambda repo, pr: [
+            {
+                "surface": "comment",
+                "author": "jjgouveia",
+                "created_at": "2026-12-28T10:00:00Z",
+                "state": "",
+                "body": body,
+            }
+        ],
+    )
+
+    item = publish_review.verify_published(
+        REPO, 2145, round_number=1, head=HEAD, flag="request-changes",
+        closed=True, reviewer="jjgouveia",
+    )
+
+    assert item["surface"] == "comment"
+
+
+def test_verify_published_rejects_a_missing_ledger(monkeypatch):
+    monkeypatch.setattr(publish_review, "read_thread_items", lambda repo, pr: [])
+
+    with pytest.raises(publish_review.GitHubError, match="no formal review"):
+        publish_review.verify_published(
+            REPO, 2145, round_number=1, head=HEAD, flag="comment", closed=False,
+            reviewer="jjgouveia",
+        )
+
+
+def test_followup_block_lists_only_open_medium_high():
+    findings = (
+        Finding(id=1, status="open", sev="high", title="high one"),
+        Finding(id=2, status="resolved", sev="high", title="resolved"),
+        Finding(id=3, status="open", sev="low", title="low one"),
+        Finding(id=4, status="open", sev="medium", title="medium one"),
+    )
+
+    block = publish_review.followup_block(findings, repo=REPO, pr=2145)
+
+    assert block is not None
+    assert "high one" in block
+    assert "medium one" in block
+    assert "resolved" not in block
+    assert "low one" not in block
+
+
+def test_cli_refuses_to_publish_when_head_moved(tmp_path, monkeypatch):
+    prose, verdicts = write_inputs(tmp_path)
+    monkeypatch.setattr(
+        publish_review,
+        "preflight",
+        lambda *a, **k: (_ for _ in ()).throw(
+            publish_review.HeadMovedError("head moved")
+        ),
+    )
+    called = []
+    monkeypatch.setattr(
+        publish_review, "publish", lambda *a, **k: called.append(True)
+    )
+
+    code = publish_review._main(base_args(prose, verdicts))
+
+    assert code == 6
+    assert called == []
+
+
+def test_cli_publishes_verifies_and_prints_followup_on_closed_pr(
+    tmp_path, monkeypatch, capsys
+):
+    prose, verdicts = write_inputs(tmp_path)
+    seen = {}
+    monkeypatch.setattr(
+        publish_review,
+        "preflight",
+        lambda *a, **k: publish_review.PullInfo(
+            state="MERGED", head=HEAD, base="main"
+        ),
+    )
+
+    def fake_publish(repo, pr, flag, body_file, *, closed=False):
+        seen["closed"] = closed
+        seen["body"] = body_file.read_text(encoding="utf-8")
+
+    monkeypatch.setattr(publish_review, "publish", fake_publish)
+    monkeypatch.setattr(
+        publish_review,
+        "verify_published",
+        lambda *a, **k: seen.setdefault("verified", True),
+    )
+
+    code = publish_review._main(base_args(prose, verdicts))
+
+    out = capsys.readouterr().out
+    assert code == 0, out
+    assert seen["closed"] is True
+    assert seen["verified"] is True
+    assert extract(seen["body"]) is not None
+    assert "FOLLOW-UP REQUIRED" in out
+    assert "railpack.toml nao e lido" in out
+
+
 # --- the skill mandates it ---------------------------------------------
 
 
@@ -359,6 +586,8 @@ def test_the_skill_publishes_through_the_script():
     skill = (ROOT / "skills" / "review-pr" / "SKILL.md").read_text(encoding="utf-8")
 
     assert "publish_review.py" in skill
+    assert "audit_reviews.py" in skill
+    assert "FOLLOW-UP REQUIRED" in skill
     # The raw gh command must not be the documented way to publish any more.
     assert "gh pr review <n> --repo <owner>/<repo> --<flag> --body-file <file>" not in skill
 

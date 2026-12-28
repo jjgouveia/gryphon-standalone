@@ -255,6 +255,11 @@ decision, reason = decide(ledger, current_head=sha, current_base="staging")
   parses as `false`. A self-review caps the flag at `comment`: requesting
   changes on your own commits is theatre, and approving them proves
   nothing.
+- The footer is a **snapshot of the review that wrote it**, not the live
+  state of the PR. An author can replace `Closes #1373` with `Refs #1373`
+  after the review and resolve the finding before merging; the old footer
+  still says `open`. Never edit a published footer by hand — the next round
+  (or the follow-up issue) is the source of truth for what was resolved.
 - `render()` escapes `<`, `>` and `&` inside the JSON strings as
   backslash-u plus the 4-hex codepoint (U+003C, U+003E, U+0026). The block
   lives in an HTML comment, so a literal `-->` in a finding title would
@@ -609,6 +614,37 @@ The CI round needs `pull-requests: read` on the analysis job: `contents:
 read` grants no such scope, so the ledger lookup would come back empty and
 every PR would look like round 1.
 
+## Auditing the trail
+
+The watcher only continues PRs that already carry a ledger. It cannot see a
+review that was posted without one, a PR whose review was requested and
+missed, or a merged PR whose open `medium`/`high` finding never became an
+issue. `scripts/audit_reviews.py` checks that trail across repositories:
+
+```bash
+python scripts/audit_reviews.py \
+  --repo Ativos-Labs/api-celer,Ativos-Labs/front-celer,Ativos-Labs/julia-back-end \
+  --since 2026-11-24T00:00:00Z
+```
+
+It reports:
+
+- formal reviews without a readable `gryphon-review-state` footer;
+- footer head vs. the commit GitHub attached the review to;
+- round numbers with holes (1, 3, 4);
+- open non-draft PRs with `review_requested` for the reviewer and no review
+  or ledger (the catch-up the event may have missed: also run
+  `gh search prs --repo <owner>/<repo> --review-requested <you> --state open`
+  in the sweep);
+- merged/closed PRs whose newest ledger has open `medium`/`high` findings
+  and whose cross-referenced issues/PRs do not cite them (by finding id such
+  as `achado 2`, or by title overlap).
+
+Exit codes: `0` clean, `1` gaps found, `2` a repository could not be queried,
+`3` bad input. Run it after a sweep or as a scheduled job; `--json` emits the
+raw result and `--from-json` replays a saved/offline fixture. Its follow-up
+check is a heuristic for a human to confirm, not a merge gate by itself.
+
 ## Paths that earn a deep read
 
 The ~5-call budget in step 2 is a default, not a ceiling. A diff that
@@ -915,6 +951,14 @@ straight from a lane's report reads as a list of claims, not a review.
   from the thread, so a re-review continues the numbering. `--dry-run`
   composes and verifies without posting.
 
+  The script checks the PR before and after posting: on an open PR whose
+  `headRefOid` no longer equals `--head` or whose base differs from `--base`
+  it refuses (exit 6) instead of attaching a footer to another commit —
+  pass `--allow-head-moved` only when you know why. After posting it reads
+  the thread back and requires a formal review by the authenticated reviewer
+  with the expected round/head/flag (or an issue comment on a closed/merged
+  PR); a silent fallback to conversation comment on an open PR is an error.
+
   Never publish with `gh pr review` directly. That was the documented way
   and it silently produced reviews with no ledger, which the watcher then
   could not resume — the loop died on exactly the reviews worth writing,
@@ -923,6 +967,12 @@ straight from a lane's report reads as a list of claims, not a review.
   a `<!-- gryphon-review-state` block the script refuses, because a second
   ledger would make the reader pick the wrong one.
 - The script posts a comment instead of a review on a merged or closed PR.
+  On that path, when any open finding is `medium` or `high`, it prints a
+  `FOLLOW-UP REQUIRED` block with each finding. That list is not advice:
+  tracked follow-up is how those findings survive the merge, so do not stop
+  at "published" — create or link an issue for every item in the same turn
+  (after the explicit yes that already authorized publishing). Do not rely
+  on a post-merge step that usually never happens.
 - If the user edits the draft, apply the edit verbatim and re-show the
   body before publishing.
 - Findings that would warrant a "before merging I'd change X" but are
@@ -933,7 +983,10 @@ straight from a lane's report reads as a list of claims, not a review.
   references the issue. Draft the issue in chat first and create it only
   after an explicit yes. Match the repo's issue conventions — title
   prefix, sections, language — by checking a recent issue from the same
-  team first.
+  team first. When a merge is already recommended, present the review
+  draft and the draft issue(s) together so one explicit yes covers both;
+  after that yes, publish the review and create the issues without asking
+  a second time.
 - **Never file a follow-up issue before checking what's already tracked.**
   Search open issues for the finding's theme:
   `gh issue list --repo <o>/<r> --state open --search "<keywords>"`.

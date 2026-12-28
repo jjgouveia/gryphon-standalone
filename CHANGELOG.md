@@ -4,6 +4,19 @@
 
 ### Added
 
+- `scripts/audit_reviews.py` audits the published review trail across repos:
+  formal reviews without a ledger footer, footer head vs. the review commit,
+  round-number holes, open PRs with `review_requested` and no trace, and
+  merged/closed PRs with open `medium`/`high` findings not cited by a
+  cross-referenced follow-up issue or PR. `--json` emits the raw result and
+  `--from-json` replays an offline fixture.
+- `publish_review.py` now checks the PR before posting: an open PR whose
+  head or base moved since `--head`/`--base` is refused (exit 6, override
+  with `--allow-head-moved`). After posting it reads the thread back and
+  requires a formal review by the authenticated reviewer with the expected
+  round/head/flag (or an issue comment on a closed/merged PR), and prints a
+  `FOLLOW-UP REQUIRED` block for open `medium`/`high` findings when the PR
+  was already closed.
 - `review-pr` and `review-multi` reuse dependency environments across review
   worktrees instead of installing them per worktree
   (`scripts/review_env.py`). The helper keys an environment by the hash of its

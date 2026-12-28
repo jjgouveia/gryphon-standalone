@@ -29,7 +29,8 @@ Exit codes:
     2  an input file could not be read
     3  the prose or the findings did not satisfy the contract
     4  the composed body does not carry the ledger it should
-    5  gh refused to publish
+    5  gh refused to publish, or the published review could not be read back
+    6  the PR head or base moved since the reviewed head (preflight refused)
 """
 
 from __future__ import annotations
@@ -39,6 +40,8 @@ import json
 import logging
 import subprocess
 import sys
+import tempfile
+from dataclasses import dataclass
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
@@ -51,6 +54,26 @@ logger = logging.getLogger("publish_review")
 
 FLAGS = ("comment", "request-changes", "approve")
 PROSE_LIMIT = 40000
+REVIEW_STATE = {
+    "approve": "APPROVED",
+    "request-changes": "CHANGES_REQUESTED",
+    "comment": "COMMENTED",
+}
+
+
+class HeadMovedError(GitHubError):
+    """The open PR no longer points at the head or base this review verified."""
+
+
+@dataclass(frozen=True)
+class PullInfo:
+    state: str
+    head: str
+    base: str
+
+    @property
+    def is_open(self) -> bool:
+        return self.state.upper() == "OPEN"
 
 
 def check_flag(flag: str, findings: tuple[Finding, ...]) -> None:
@@ -163,9 +186,10 @@ def publish(repo: str, pr: int, flag: str, body_file: Path, *, closed: bool = Fa
         raise GitHubError(done.stderr.strip() or f"gh exited {done.returncode}")
 
 
-def pr_is_open(repo: str, pr: int) -> bool:
+def _gh(args: list[str]) -> str:
+    """Run one read-only ``gh`` call and return stdout."""
     done = subprocess.run(
-        ["gh", "pr", "view", str(pr), "--repo", repo, "--json", "state"],
+        ["gh", *args],
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -173,10 +197,200 @@ def pr_is_open(repo: str, pr: int) -> bool:
     )
     if done.returncode != 0:
         raise GitHubError(done.stderr.strip() or f"gh exited {done.returncode}")
+    return done.stdout or ""
+
+
+def pr_details(repo: str, pr: int) -> PullInfo:
+    """The PR's state plus the head and base it points at right now."""
+    raw = _gh(
+        [
+            "pr",
+            "view",
+            str(pr),
+            "--repo",
+            repo,
+            "--json",
+            "state,headRefOid,baseRefName",
+        ]
+    )
     try:
-        return json.loads(done.stdout).get("state") == "OPEN"
+        data = json.loads(raw)
     except json.JSONDecodeError as exc:
         raise GitHubError(f"could not read the PR state: {exc}") from exc
+    if not isinstance(data, dict):
+        raise GitHubError("gh did not return a PR object")
+    return PullInfo(
+        state=str(data.get("state") or ""),
+        head=str(data.get("headRefOid") or ""),
+        base=str(data.get("baseRefName") or ""),
+    )
+
+
+def pr_is_open(repo: str, pr: int) -> bool:
+    return pr_details(repo, pr).is_open
+
+
+def preflight(
+    repo: str,
+    pr: int,
+    *,
+    head: str,
+    base: str,
+    allow_head_moved: bool = False,
+) -> PullInfo:
+    """Refuse an open PR whose refs no longer match the reviewed head.
+
+    A review is attached by GitHub to whatever head the PR has when it is
+    submitted. If the author pushed during the review, the footer would
+    claim one SHA while GitHub records another — the mismatch this check
+    exists to stop. A merged or closed PR has no merge gate left, so the
+    comparison is skipped and the caller falls back to an issue comment.
+    """
+    info = pr_details(repo, pr)
+    if not info.is_open:
+        return info
+    if info.base != base:
+        raise HeadMovedError(
+            f"{repo}#{pr} base is {info.base!r}, but this review verified "
+            f"{base!r}; refusing to publish against another base"
+        )
+    if info.head.lower() != head.lower():
+        if allow_head_moved:
+            logger.warning(
+                "%s#%s head moved from %s to %s; publishing because "
+                "--allow-head-moved was passed",
+                repo,
+                pr,
+                head[:8],
+                info.head[:8],
+            )
+        else:
+            raise HeadMovedError(
+                f"{repo}#{pr} head is {info.head[:8]}, but this review verified "
+                f"{head[:8]}; re-read the new commits or pass --allow-head-moved "
+                "explicitly"
+            )
+    return info
+
+
+def current_login() -> str:
+    login = _gh(["api", "user", "--jq", ".login"]).strip()
+    if not login:
+        raise GitHubError("gh did not report the authenticated login")
+    return login
+
+
+def read_thread_items(repo: str, pr: int) -> list[dict[str, str]]:
+    """Review and issue-comment items, oldest first, with author and surface."""
+    items: list[dict[str, str]] = []
+    for path, surface in (
+        (f"repos/{repo}/pulls/{pr}/reviews", "review"),
+        (f"repos/{repo}/issues/{pr}/comments", "comment"),
+    ):
+        try:
+            payload = json.loads(_gh(["api", path, "--paginate"]))
+        except json.JSONDecodeError as exc:
+            raise GitHubError(f"could not parse {path}: {exc}") from exc
+        if not isinstance(payload, list):
+            raise GitHubError(f"{path} did not return a list")
+        for item in payload:
+            if not isinstance(item, dict):
+                continue
+            user = item.get("user")
+            author = str(user.get("login") or "") if isinstance(user, dict) else ""
+            body = item.get("body")
+            if not isinstance(body, str) or not body.strip():
+                continue
+            items.append(
+                {
+                    "surface": surface,
+                    "author": author,
+                    "created_at": str(
+                        item.get("submitted_at") or item.get("created_at") or ""
+                    ),
+                    "state": str(item.get("state") or ""),
+                    "body": body,
+                }
+            )
+    items.sort(key=lambda item: item["created_at"])
+    return items
+
+
+def verify_published(
+    repo: str,
+    pr: int,
+    *,
+    round_number: int,
+    head: str,
+    flag: str,
+    closed: bool,
+    reviewer: str | None = None,
+) -> dict[str, str]:
+    """Read the thread back and confirm the review that landed is ours.
+
+    The publish command exiting 0 only means GitHub accepted the request.
+    An open PR that ends up with a conversation comment instead of a formal
+    review breaks the merge gate without anyone noticing, and a body that
+    lost its ledger breaks the next round. Both are checked here.
+    """
+    login = reviewer or current_login()
+    expected_state = REVIEW_STATE[flag]
+    matches: list[dict[str, str]] = []
+    for item in read_thread_items(repo, pr):
+        if item["author"] != login:
+            continue
+        try:
+            ledger = extract(item["body"])
+        except LedgerError:
+            continue
+        if ledger is None:
+            continue
+        if (ledger.round, ledger.head, ledger.flag) != (round_number, head, flag):
+            continue
+        if closed:
+            surface_ok = item["surface"] == "comment"
+        else:
+            surface_ok = (
+                item["surface"] == "review" and item["state"] == expected_state
+            )
+        if surface_ok:
+            matches.append(item)
+    if not matches:
+        where = "issue comment" if closed else f"formal review ({expected_state})"
+        raise GitHubError(
+            f"published round {round_number} on {repo}#{pr}, but the thread has no "
+            f"{where} by {login} carrying the expected ledger "
+            f"(round={round_number}, head={head[:8]}, flag={flag})"
+        )
+    return matches[-1]
+
+
+def followup_findings(findings: tuple[Finding, ...]) -> tuple[Finding, ...]:
+    """Open medium/high findings that need a tracked follow-up after merge."""
+    return tuple(
+        finding
+        for finding in findings
+        if finding.is_open and finding.sev in ("high", "medium")
+    )
+
+
+def followup_block(
+    findings: tuple[Finding, ...], *, repo: str, pr: int
+) -> str | None:
+    """The mandatory follow-up list printed after publishing on a closed PR."""
+    pending = followup_findings(findings)
+    if not pending:
+        return None
+    lines = [
+        f"FOLLOW-UP REQUIRED on {repo}#{pr} (PR is closed/merged): "
+        "create or link an issue for each open MED/HIGH finding before "
+        "considering the review closed."
+    ]
+    for finding in pending:
+        lines.append(
+            f"- finding #{finding.id} [{finding.sev.upper()}] {finding.title}"
+        )
+    return "\n".join(lines)
 
 
 def _main(argv: list[str] | None = None) -> int:
@@ -203,6 +417,11 @@ def _main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--dry-run", action="store_true", help="Compose and verify, but do not publish"
+    )
+    parser.add_argument(
+        "--allow-head-moved",
+        action="store_true",
+        help="Publish even if the open PR head moved since --head (logged)",
     )
     args = parser.parse_args(argv)
 
@@ -284,21 +503,54 @@ def _main(argv: list[str] | None = None) -> int:
         return 0
 
     try:
-        closed = not pr_is_open(args.repo, args.pr)
-        import tempfile
+        info = preflight(
+            args.repo,
+            args.pr,
+            head=args.head,
+            base=args.base,
+            allow_head_moved=args.allow_head_moved,
+        )
+    except HeadMovedError as exc:
+        logger.error("%s", exc)
+        return 6
+    except GitHubError as exc:
+        logger.error("%s", exc)
+        return 5
 
+    closed = not info.is_open
+    body_file: Path | None = None
+    try:
         with tempfile.NamedTemporaryFile(
             "w", suffix=".md", delete=False, encoding="utf-8"
         ) as handle:
             handle.write(body)
             body_file = Path(handle.name)
         publish(args.repo, args.pr, args.flag, body_file, closed=closed)
-        body_file.unlink(missing_ok=True)
     except (GitHubError, OSError) as exc:
+        logger.error("%s", exc)
+        return 5
+    finally:
+        if body_file is not None:
+            body_file.unlink(missing_ok=True)
+
+    try:
+        verify_published(
+            args.repo,
+            args.pr,
+            round_number=round_number,
+            head=args.head,
+            flag=args.flag,
+            closed=closed,
+        )
+    except GitHubError as exc:
         logger.error("%s", exc)
         return 5
 
     print(f"published round {round_number} on {args.repo}#{args.pr} as {args.flag}")
+    if closed:
+        block = followup_block(findings, repo=args.repo, pr=args.pr)
+        if block is not None:
+            print(block)
     return 0
 
 
